@@ -1,5 +1,6 @@
 import hashlib
 import io
+import json
 import os
 import random
 from datetime import date, datetime, timedelta
@@ -54,10 +55,14 @@ def init_cloud_db():
             prefix TEXT DEFAULT '',
             xml_url TEXT DEFAULT 'https://opt-drop.com/storage/xml/opt-drop-0.xml',
             selected_groups TEXT DEFAULT '',
+            settings_json TEXT DEFAULT '{}',
             valid_until DATE NOT NULL,
             is_active BOOLEAN DEFAULT TRUE,
             created_at TIMESTAMP DEFAULT NOW()
         )
+    """)
+    cur.execute("""
+        ALTER TABLE clients ADD COLUMN IF NOT EXISTS settings_json TEXT DEFAULT '{}'
     """)
     cur.execute("""
         CREATE TABLE IF NOT EXISTS sku_category_map (
@@ -109,11 +114,50 @@ init_cloud_db()
 
 
 def sanitize_category_path(cat_path: str) -> str:
+    """Нормалізує шлях категорії для внутрішнього зберігання та зіставлення."""
     if not cat_path:
         return ""
-    cleaned = str(cat_path).replace("/", "-").replace("\\", "-")
+    cleaned = str(cat_path).replace("/", " > ").replace("\\", " > ")
     cleaned = cleaned.replace("—", "-").replace("–", "-")
-    return " ".join(cleaned.split())
+    parts = [p.strip() for p in cleaned.split(">") if p.strip()]
+    return " > ".join(parts)
+
+
+def format_horoshop_category(cat_path: str) -> str:
+    """Форматує шлях категорії для імпорту в Хорошоп: роздільник '/' без пробілів."""
+    if not cat_path:
+        return ""
+    cleaned = str(cat_path).replace("\\", "/").replace(">", "/")
+    cleaned = cleaned.replace("—", "-").replace("–", "-")
+    parts = [p.strip() for p in cleaned.split("/") if p.strip()]
+    return "/".join(parts)
+
+
+def load_client_settings(raw_json: str) -> dict:
+    defaults = {
+        "hide_new_on_site": True,
+        "only_in_stock": True,
+        "min_qty": 2,
+        "min_price_enabled": False,
+        "min_price_val": 800,
+        "t1_on": True, "t1_pct": 45,
+        "t2_on": True, "t2_pct": 35,
+        "t3_on": True, "t3_pct": 30,
+        "t4_on": True, "t4_pct": 25,
+        "t5_on": True, "t5_pct": 20,
+        "old_price_min": 15,
+        "old_price_max": 20,
+        "promo_days_options": [4, 5]
+    }
+    if not raw_json:
+        return defaults
+    try:
+        saved = json.loads(raw_json)
+        if isinstance(saved, dict):
+            defaults.update(saved)
+    except Exception:
+        pass
+    return defaults
 
 
 # ==============================================================================
@@ -150,7 +194,6 @@ def import_category_map_to_cloud(excel_source):
         best_cat = max(cats_dict.items(), key=lambda x: x[1])[0]
         fallback_rows.append((g_name, best_cat))
 
-    # Зчитуємо переклади з вкладки "Переводы", якщо вона є у файлі
     trans_dict = {}
     if "Переводы" in xls.sheet_names:
         df_tr = pd.read_excel(xls, sheet_name="Переводы", dtype=str).fillna("")
@@ -374,7 +417,7 @@ HOROSHOP_BASE_COLUMNS = [
 ]
 
 
-def build_horoshop_row(item, full_sku, site_cat, retail_price, old_price, avail_str, promo_end_str, display_flag, all_char_columns):
+def build_horoshop_row(item, full_sku, horoshop_cat, retail_price, old_price, avail_str, promo_end_str, display_flag, all_char_columns):
     row_dict = {col: "" for col in HOROSHOP_BASE_COLUMNS}
     row_dict["Артикул"] = full_sku
     row_dict["Родительский артикул"] = full_sku
@@ -382,7 +425,7 @@ def build_horoshop_row(item, full_sku, site_cat, retail_price, old_price, avail_
     row_dict["Название (UA)"] = item["name_ua"]
     row_dict["Название (RU)"] = item["name_ru"]
     row_dict["Бренд"] = item["brand"]
-    row_dict["Раздел"] = site_cat
+    row_dict["Раздел"] = horoshop_cat
     row_dict["Цена"] = retail_price
     row_dict["Старая цена"] = old_price
     row_dict["Валюта"] = "UAH"
@@ -410,25 +453,24 @@ def render_user_guide():
     with st.expander("📖 Інструкція та довідка: як працює система і що робити з файлами"):
         st.markdown("""
 ### Навіщо потрібна ця програма?
-Сервіс автоматизує щоденне завантаження та оновлення товарів дропшипінг-постачальника **Opt-Drop** для інтернет-магазинів на платформі **Хорошоп**. Програма сама додає префікс до артикулів, розкладає товари по дереву категорій сайту (UA), рахує роздрібну ціну за ступінчастою націнкою, генерує акційну стару ціну з таймером та відокремлює нові позиції від оновлення залишків.
+Сервіс автоматизує щоденне завантаження та оновлення товарів дропшипінг-постачальника **Opt-Drop** для інтернет-магазинів на платформі **Хорошоп**. Програма сама додає префікс до артикулів, розкладає товари по дереву категорій сайту у форматі Хорошопа (`Розділ/Підрозділ`), рахує роздрібну ціну за ступінчастою націнкою, генерує акційну стару ціну з таймером та відокремлює нові позиції від оновлення залишків.
 
 ---
 
 ### Як користуватися сервісом (покроково)
 1. **Перевірте префікс зліва:** у бічній панелі вказано префікс вашого магазину (наприклад, `MT-`), який автоматично додається до кожного артикулу постачальника, щоб уникнути дублів на сайті.
 2. **Крок 1 (Завантаження прайсу):** натисніть **«Завантажити та розібрати XML постачальника»** для отримання актуальних цін і залишків онлайн (або завантажте Excel-файл постачальника вручну).
-3. **Крок 2 (Вибір категорій та фільтрів):** позначте галочками потрібні категорії постачальника, вкажіть мінімальний залишок (рекомендовано від `2 шт.`) та оберіть, чи приховувати нові товари на вітрині (`Отображать = Нет`) до моменту написання унікальних текстів.
+3. **Крок 2 (Вибір категорій та фільтрів):** позначте галочками потрібні категорії постачальника, вкажіть мінімальний залишок, за потреби увімкніть фільтр мінімальної закупівельної ціни та оберіть, чи приховувати нові товари на вітрині (`Отображать = Нет`).
 4. **Крок 3 (Націнка та акції):** налаштуйте відсоток націнки для кожного цінового діапазону, діапазон накрутки для закресленої «Старої ціни» та кількість днів до завершення акції.
-5. **Крок 4 (Формування файлів):** натисніть **«Сформувати файли вивантаження для Хорошопа»** та завантажте сформовані Excel-таблиці.
+5. **Крок 4 (Збереження налаштувань та формування файлів):** натисніть **«💾 Зберегти мої налаштування»**, щоб усі обрані категорії, фільтри та націнки закріпилися за вашим акаунтом на майбутнє, а потім натисніть **«🚀 Сформувати файли вивантаження для Хорошопа»**.
 
 ---
 
 ### Що означає кожен сформований файл?
-* **📥 1. Імпорт нових товарів (Хорошоп):** повністю готові картки нових товарів із розподіленими категоріями, фотографіями, характеристиками та цінами.
-  * *Порада для SEO та конверсії:* перед завантаженням у Хорошоп цей файл можна пропустити через **Gemini / Google Apps Script**, щоб згенерувати унікальні продаючі описи (UA/RU), SEO-заголовки (`HTML title`, `h1`) та метатеги (`META description`), після чого увімкнути відображення товарів на вітрині.
+* **📥 1. Імпорт нових товарів (Хорошоп):** повністю готові картки нових товарів із розподіленими категоріями через `/`, фотографіями, характеристиками та цінами.
 * **📥 2. Оновлення цін та наявності:** легкий файл тільки для тих товарів, які вже були вивантажені у ваш магазин раніше. Він оновлює виключно ціни, статус наявності та дату акції, **не затираючи ваші унікальні тексти, фото та SEO-налаштування** в Хорошопі.
-* **📥 3. Довідник категорій та брендів:** список нових розділів (одразу на двох мовах — UA та RU) і нових виробників, яких ще не було у вашому магазині. Створіть ці розділи в Хорошопі перед імпортом нових товарів.
-* **📥 4. Нові товари без точної категорії (формат Хорошопа):** свіжі новинки постачальника, яких ще немає в загальному довіднику точних категорій. Програма вже оформила їх у повному шаблоні Хорошопа (з фото, цінами та характеристиками) і підставила орієнтовний розділ. Ви можете перевірити колонку `Раздел`, за потреби згенерувати унікальні описи та метатеги через Gemini і відразу завантажити файл у Хорошоп.
+* **📥 3. Довідник категорій та брендів:** список нових розділів (одразу на двох мовах — UA та RU у форматі `Розділ/Підрозділ`) і нових виробників, яких ще не було у вашому магазині.
+* **📥 4. Нові товари без точної категорії (формат Хорошопа):** свіжі новинки постачальника, яких ще немає в загальному довіднику точних категорій. Програма вже оформила їх у повному шаблоні Хорошопа (з фото, цінами та характеристиками) і підставила орієнтовний розділ через `/`.
         """)
 
 
@@ -632,6 +674,8 @@ def render_workspace(active_username: str):
     cur.close()
     conn.close()
 
+    saved_cfg = load_client_settings(client_row.get("settings_json", "{}"))
+
     with st.sidebar:
         st.header("1. Профіль магазину")
         st.write(f"Магазин: **{client_row['store_name']}**")
@@ -666,10 +710,11 @@ def render_workspace(active_username: str):
         horizontal=True
     )
 
+    xml_url_input = client_row["xml_url"] or "https://opt-drop.com/storage/xml/opt-drop-0.xml"
     if source_mode.startswith("🌐"):
         xml_url_input = st.text_input(
             "Пряме посилання на XML Opt-Drop",
-            value=client_row["xml_url"] or "https://opt-drop.com/storage/xml/opt-drop-0.xml"
+            value=xml_url_input
         )
         if st.button("🔄 Завантажити та розібрати XML постачальника", type="primary"):
             with st.spinner("Завантажуємо та парсимо XML Opt-Drop..."):
@@ -715,7 +760,12 @@ def render_workspace(active_username: str):
             in_stock_items=("in_stock", "sum")
         ).reset_index().sort_values("in_stock_items", ascending=False)
 
-        grp_stats["Основна категорія вітрини (приклад)"] = grp_stats["supplier_group"].map(group_to_cat).fillna("⚠️ Нова група (потрібен Gemini)")
+        grp_stats["Основна категорія вітрини (приклад)"] = (
+            grp_stats["supplier_group"]
+            .map(group_to_cat)
+            .apply(format_horoshop_category)
+            .replace("", "⚠️ Нова група (потрібен Gemini)")
+        )
 
         saved_groups = set((client_row["selected_groups"] or "").split("|||"))
         grp_stats.insert(0, "Обрати", grp_stats["supplier_group"].isin(saved_groups))
@@ -737,29 +787,51 @@ def render_workspace(active_username: str):
 
         col_f1, col_f2, col_f3 = st.columns(3)
         with col_f1:
-            hide_new_on_site = st.checkbox("🙈 Для нових товарів ставити Отображать = Нет", value=True)
+            hide_new_on_site = st.checkbox(
+                "🙈 Для нових товарів ставити Отображать = Нет",
+                value=bool(saved_cfg["hide_new_on_site"])
+            )
         with col_f2:
-            only_in_stock = st.checkbox("✅ Брати тільки товари в наявності (+)", value=True)
+            only_in_stock = st.checkbox(
+                "✅ Брати тільки товари в наявності (+)",
+                value=bool(saved_cfg["only_in_stock"])
+            )
         with col_f3:
-            min_qty = st.number_input("Мінімальний залишок у постачальника (шт.)", min_value=1, max_value=100, value=2)
+            min_qty = st.number_input(
+                "Мінімальний залишок у постачальника (шт.)",
+                min_value=1, max_value=100, value=int(saved_cfg["min_qty"])
+            )
+
+        col_pmin1, col_pmin2 = st.columns([2, 1])
+        with col_pmin1:
+            min_price_enabled = st.checkbox(
+                "🚫 Не завантажувати товари дешевше вказаної ціни постачальника",
+                value=bool(saved_cfg["min_price_enabled"])
+            )
+        with col_pmin2:
+            min_price_val = st.number_input(
+                "Мінімальна закупівельна ціна (грн)",
+                min_value=1, max_value=100000, value=int(saved_cfg["min_price_val"]), step=50,
+                disabled=not min_price_enabled
+            )
 
         st.subheader("Крок 3. Ступінчаста націнка та акційна стара ціна")
         c1, c2, c3, c4, c5 = st.columns(5)
         with c1:
-            t1_on = st.checkbox("До 500 грн", value=True)
-            t1_pct = st.number_input("Націнка % (до 500)", value=45, step=5)
+            t1_on = st.checkbox("До 500 грн", value=bool(saved_cfg["t1_on"]))
+            t1_pct = st.number_input("Націнка % (до 500)", value=int(saved_cfg["t1_pct"]), step=5)
         with c2:
-            t2_on = st.checkbox("500 - 1000 грн", value=True)
-            t2_pct = st.number_input("Націнка % (500-1000)", value=35, step=5)
+            t2_on = st.checkbox("500 - 1000 грн", value=bool(saved_cfg["t2_on"]))
+            t2_pct = st.number_input("Націнка % (500-1000)", value=int(saved_cfg["t2_pct"]), step=5)
         with c3:
-            t3_on = st.checkbox("1000 - 2000 грн", value=True)
-            t3_pct = st.number_input("Націнка % (1000-2000)", value=30, step=5)
+            t3_on = st.checkbox("1000 - 2000 грн", value=bool(saved_cfg["t3_on"]))
+            t3_pct = st.number_input("Націнка % (1000-2000)", value=int(saved_cfg["t3_pct"]), step=5)
         with c4:
-            t4_on = st.checkbox("2000 - 3000 грн", value=True)
-            t4_pct = st.number_input("Націнка % (2000-3000)", value=25, step=5)
+            t4_on = st.checkbox("2000 - 3000 грн", value=bool(saved_cfg["t4_on"]))
+            t4_pct = st.number_input("Націнка % (2000-3000)", value=int(saved_cfg["t4_pct"]), step=5)
         with c5:
-            t5_on = st.checkbox("Понад 3000 грн", value=True)
-            t5_pct = st.number_input("Націнка % (3000+)", value=20, step=5)
+            t5_on = st.checkbox("Понад 3000 грн", value=bool(saved_cfg["t5_on"]))
+            t5_pct = st.number_input("Націнка % (3000+)", value=int(saved_cfg["t5_pct"]), step=5)
 
         tiers = [
             {"enabled": t1_on, "min": 0, "max": 500, "pct": t1_pct},
@@ -771,32 +843,90 @@ def render_workspace(active_username: str):
 
         p_col1, p_col2, p_col3 = st.columns(3)
         with p_col1:
-            old_price_min = st.number_input("Стара ціна: мін. накрутка %", min_value=5, max_value=80, value=15)
+            old_price_min = st.number_input(
+                "Стара ціна: мін. накрутка %",
+                min_value=5, max_value=80, value=int(saved_cfg["old_price_min"])
+            )
         with p_col2:
-            old_price_max = st.number_input("Стара ціна: макс. накрутка %", min_value=5, max_value=90, value=20)
+            old_price_max = st.number_input(
+                "Стара ціна: макс. накрутка %",
+                min_value=5, max_value=90, value=int(saved_cfg["old_price_max"])
+            )
         with p_col3:
-            promo_days_options = st.multiselect("Рандом днів до кінця акції", [3, 4, 5, 6, 7], default=[4, 5])
+            saved_days = [d for d in saved_cfg.get("promo_days_options", [4, 5]) if d in [3, 4, 5, 6, 7]]
+            promo_days_options = st.multiselect(
+                "Рандом днів до кінця акції",
+                [3, 4, 5, 6, 7],
+                default=saved_days or [4, 5]
+            )
+
+        current_settings_payload = json.dumps({
+            "hide_new_on_site": hide_new_on_site,
+            "only_in_stock": only_in_stock,
+            "min_qty": min_qty,
+            "min_price_enabled": min_price_enabled,
+            "min_price_val": min_price_val,
+            "t1_on": t1_on, "t1_pct": t1_pct,
+            "t2_on": t2_on, "t2_pct": t2_pct,
+            "t3_on": t3_on, "t3_pct": t3_pct,
+            "t4_on": t4_on, "t4_pct": t4_pct,
+            "t5_on": t5_on, "t5_pct": t5_pct,
+            "old_price_min": old_price_min,
+            "old_price_max": old_price_max,
+            "promo_days_options": promo_days_options
+        }, ensure_ascii=False)
 
         st.divider()
-        if st.button("🚀 Сформувати файли вивантаження для Хорошопа", type="primary"):
+        btn_col1, btn_col2 = st.columns([1, 2])
+        with btn_col1:
+            if st.button("💾 Зберегти мої налаштування", use_container_width=True):
+                conn = get_conn()
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    UPDATE clients
+                    SET prefix = %s, xml_url = %s, selected_groups = %s, settings_json = %s
+                    WHERE username = %s
+                    """,
+                    (prefix_input, xml_url_input, "|||".join(chosen_groups), current_settings_payload, active_username)
+                )
+                conn.commit()
+                cur.close()
+                conn.close()
+                st.success("✅ Налаштування (категорії, фільтри та націнки) збережено у вашому профілі!")
+
+        with btn_col2:
+            run_export_clicked = st.button(
+                "🚀 Сформувати файли вивантаження для Хорошопа",
+                type="primary",
+                use_container_width=True
+            )
+
+        if run_export_clicked:
             if not chosen_groups:
                 st.warning("Позначте галочками хоча б одну категорію постачальника у таблиці вище!")
             else:
                 conn = get_conn()
                 cur = conn.cursor(cursor_factory=RealDictCursor)
                 cur.execute(
-                    "UPDATE clients SET prefix = %s, selected_groups = %s WHERE username = %s",
-                    (prefix_input, "|||".join(chosen_groups), active_username)
+                    """
+                    UPDATE clients
+                    SET prefix = %s, xml_url = %s, selected_groups = %s, settings_json = %s
+                    WHERE username = %s
+                    """,
+                    (prefix_input, xml_url_input, "|||".join(chosen_groups), current_settings_payload, active_username)
                 )
                 cur.execute("SELECT raw_sku, brand, site_category FROM synced_products WHERE username = %s", (active_username,))
                 synced_rows = cur.fetchall()
                 already_synced_skus = {r["raw_sku"] for r in synced_rows}
                 known_brands = {r["brand"] for r in synced_rows if r["brand"]}
-                known_cats = {r["site_category"] for r in synced_rows if r["site_category"]}
+                known_cats = {format_horoshop_category(r["site_category"]) for r in synced_rows if r["site_category"]}
 
                 filtered = df_sup[df_sup["supplier_group"].isin(chosen_groups)].copy()
                 if only_in_stock:
                     filtered = filtered[(filtered["in_stock"]) & (filtered["qty"] >= min_qty)]
+                if min_price_enabled:
+                    filtered = filtered[filtered["price"] >= float(min_price_val)]
 
                 new_products_rows = []
                 update_rows = []
@@ -804,7 +934,7 @@ def render_workspace(active_username: str):
                 all_char_columns = set()
                 uncat_char_columns = set()
                 new_brands_found = set()
-                new_cats_found = set()
+                new_cats_found = {}
                 newly_synced_records = []
 
                 now_dt = datetime.now()
@@ -816,10 +946,14 @@ def render_workspace(active_username: str):
                     full_sku = f"{prefix_input}{raw_sku}"
                     sup_grp = item["supplier_group"]
 
-                    site_cat = sku_to_cat.get(raw_sku)
-                    is_exact_mapped = bool(site_cat)
-                    if not site_cat:
-                        site_cat = group_to_cat.get(sup_grp, sanitize_category_path(sup_grp))
+                    raw_site_cat = sku_to_cat.get(raw_sku)
+                    is_exact_mapped = bool(raw_site_cat)
+                    if not raw_site_cat:
+                        raw_site_cat = group_to_cat.get(sup_grp, sanitize_category_path(sup_grp))
+
+                    horoshop_cat = format_horoshop_category(raw_site_cat)
+                    raw_ru_cat = ua_to_ru_cat.get(raw_site_cat, "")
+                    horoshop_ru_cat = format_horoshop_category(raw_ru_cat) if raw_ru_cat else ""
 
                     retail_price = calculate_final_price(item["price"], tiers, round_to_int=True)
                     rand_old_pct = random.uniform(old_price_min, max(old_price_min, old_price_max))
@@ -832,8 +966,8 @@ def render_workspace(active_username: str):
                     brand_val = item["brand"]
                     if brand_val and brand_val not in known_brands:
                         new_brands_found.add(brand_val)
-                    if site_cat and site_cat not in known_cats:
-                        new_cats_found.add(site_cat)
+                    if horoshop_cat and horoshop_cat not in known_cats:
+                        new_cats_found[horoshop_cat] = horoshop_ru_cat
 
                     if raw_sku in already_synced_skus:
                         update_rows.append({
@@ -847,7 +981,7 @@ def render_workspace(active_username: str):
 
                     if not is_exact_mapped:
                         u_row = build_horoshop_row(
-                            item, full_sku, site_cat, retail_price, old_price,
+                            item, full_sku, horoshop_cat, retail_price, old_price,
                             avail_str, promo_end_str, display_flag, uncat_char_columns
                         )
                         u_row["Група постачальника (для перевірки)"] = sup_grp
@@ -855,12 +989,12 @@ def render_workspace(active_username: str):
                         continue
 
                     row_dict = build_horoshop_row(
-                        item, full_sku, site_cat, retail_price, old_price,
+                        item, full_sku, horoshop_cat, retail_price, old_price,
                         avail_str, promo_end_str, display_flag, all_char_columns
                     )
                     new_products_rows.append(row_dict)
                     newly_synced_records.append((
-                        active_username, raw_sku, full_sku, site_cat, brand_val, now_dt, avail_str
+                        active_username, raw_sku, full_sku, horoshop_cat, brand_val, now_dt, avail_str
                     ))
 
                 if newly_synced_records:
@@ -902,13 +1036,12 @@ def render_workspace(active_username: str):
 
                 if new_brands_found or new_cats_found:
                     buf_refs = io.BytesIO()
-                    sorted_ua_cats = sorted(list(new_cats_found))
                     cats_table = [
                         {
                             "Нові розділи (UA)": c_ua,
-                            "Нові розділи (RU)": ua_to_ru_cat.get(c_ua, "")
+                            "Нові розділи (RU)": new_cats_found[c_ua]
                         }
-                        for c_ua in sorted_ua_cats
+                        for c_ua in sorted(list(new_cats_found.keys()))
                     ]
                     with pd.ExcelWriter(buf_refs, engine="openpyxl") as writer:
                         pd.DataFrame(cats_table).to_excel(writer, sheet_name="Категорії", index=False)
