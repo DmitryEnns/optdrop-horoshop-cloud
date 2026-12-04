@@ -73,6 +73,12 @@ def init_cloud_db():
         )
     """)
     cur.execute("""
+        CREATE TABLE IF NOT EXISTS category_translations (
+            cat_ua TEXT PRIMARY KEY,
+            cat_ru TEXT NOT NULL
+        )
+    """)
+    cur.execute("""
         CREATE TABLE IF NOT EXISTS synced_products (
             username TEXT NOT NULL,
             raw_sku TEXT NOT NULL,
@@ -111,7 +117,7 @@ def sanitize_category_path(cat_path: str) -> str:
 
 
 # ==============================================================================
-# ЗАВАНТАЖЕННЯ ДОВІДНИКА КАТЕГОРІЙ (category_map.xlsx) У ХМАРУ
+# ЗАВАНТАЖЕННЯ ДОВІДНИКА КАТЕГОРІЙ ТА ПЕРЕКЛАДІВ (category_map.xlsx) У ХМАРУ
 # ==============================================================================
 
 def import_category_map_to_cloud(excel_source):
@@ -144,6 +150,20 @@ def import_category_map_to_cloud(excel_source):
         best_cat = max(cats_dict.items(), key=lambda x: x[1])[0]
         fallback_rows.append((g_name, best_cat))
 
+    # Зчитуємо переклади з вкладки "Переводы", якщо вона є у файлі
+    trans_dict = {}
+    if "Переводы" in xls.sheet_names:
+        df_tr = pd.read_excel(xls, sheet_name="Переводы", dtype=str).fillna("")
+        if len(df_tr.columns) >= 2:
+            ua_col, ru_col = df_tr.columns[0], df_tr.columns[1]
+            for _, r in df_tr.iterrows():
+                c_ua = sanitize_category_path(r[ua_col])
+                c_ru = sanitize_category_path(r[ru_col])
+                if c_ua and c_ru:
+                    trans_dict[c_ua] = (c_ua, c_ru)
+
+    trans_rows = list(trans_dict.values())
+
     conn = get_conn()
     cur = conn.cursor()
     if sku_rows:
@@ -171,10 +191,22 @@ def import_category_map_to_cloud(excel_source):
             fallback_rows,
             page_size=500
         )
+    if trans_rows:
+        execute_values(
+            cur,
+            """
+            INSERT INTO category_translations (cat_ua, cat_ru)
+            VALUES %s
+            ON CONFLICT (cat_ua) DO UPDATE SET
+                cat_ru = EXCLUDED.cat_ru
+            """,
+            trans_rows,
+            page_size=1000
+        )
     conn.commit()
     cur.close()
     conn.close()
-    return len(sku_rows), len(fallback_rows)
+    return len(sku_rows), len(fallback_rows), len(trans_rows)
 
 
 # ==============================================================================
@@ -395,7 +427,7 @@ def render_user_guide():
 * **📥 1. Імпорт нових товарів (Хорошоп):** повністю готові картки нових товарів із розподіленими категоріями, фотографіями, характеристиками та цінами.
   * *Порада для SEO та конверсії:* перед завантаженням у Хорошоп цей файл можна пропустити через **Gemini / Google Apps Script**, щоб згенерувати унікальні продаючі описи (UA/RU), SEO-заголовки (`HTML title`, `h1`) та метатеги (`META description`), після чого увімкнути відображення товарів на вітрині.
 * **📥 2. Оновлення цін та наявності:** легкий файл тільки для тих товарів, які вже були вивантажені у ваш магазин раніше. Він оновлює виключно ціни, статус наявності та дату акції, **не затираючи ваші унікальні тексти, фото та SEO-налаштування** в Хорошопі.
-* **📥 3. Довідник категорій та брендів:** список нових розділів та виробників, яких ще не було у вашому магазині. Завантажте їх у Хорошоп перед імпортом нових товарів, щоб система автоматично створила потрібні гілки каталогу.
+* **📥 3. Довідник категорій та брендів:** список нових розділів (одразу на двох мовах — UA та RU) і нових виробників, яких ще не було у вашому магазині. Створіть ці розділи в Хорошопі перед імпортом нових товарів.
 * **📥 4. Нові товари без точної категорії (формат Хорошопа):** свіжі новинки постачальника, яких ще немає в загальному довіднику точних категорій. Програма вже оформила їх у повному шаблоні Хорошопа (з фото, цінами та характеристиками) і підставила орієнтовний розділ. Ви можете перевірити колонку `Раздел`, за потреби згенерувати унікальні описи та метатеги через Gemini і відразу завантажити файл у Хорошоп.
         """)
 
@@ -471,27 +503,32 @@ def render_admin_panel():
     sku_cnt = cur.fetchone()["cnt"]
     cur.execute("SELECT COUNT(*) as cnt FROM group_fallback_map")
     grp_cnt = cur.fetchone()["cnt"]
+    cur.execute("SELECT COUNT(*) as cnt FROM category_translations")
+    tr_cnt = cur.fetchone()["cnt"]
     cur.close()
     conn.close()
 
-    st.subheader("1. Загальна хмарна база категорій (UA)")
-    st.info(f"Зараз у хмарній базі для всіх клієнтів: **{sku_cnt}** точних артикулів та **{grp_cnt}** груп постачальника.")
+    st.subheader("1. Загальна хмарна база категорій (UA + RU)")
+    st.info(
+        f"Зараз у хмарній базі: **{sku_cnt}** точних артикулів, "
+        f"**{grp_cnt}** груп постачальника та **{tr_cnt}** перекладів категорій (UA -> RU)."
+    )
 
     col_cat1, col_cat2 = st.columns(2)
     with col_cat1:
         if os.path.exists("category_map.xlsx"):
             if st.button("📥 Завантажити category_map.xlsx з репозиторію у хмару"):
-                with st.spinner("Завантажуємо 12 000+ категорій у Supabase..."):
-                    s_c, g_c = import_category_map_to_cloud("category_map.xlsx")
-                    st.success(f"Готово! У хмару завантажено {s_c} артикулів та {g_c} груп.")
+                with st.spinner("Завантажуємо базу та переклади у Supabase..."):
+                    s_c, g_c, t_c = import_category_map_to_cloud("category_map.xlsx")
+                    st.success(f"Готово! Завантажено {s_c} артикулів, {g_c} груп та {t_c} перекладів (UA -> RU).")
                     st.rerun()
     with col_cat2:
         up_map = st.file_uploader("Оновити базу з нового файлу category_map.xlsx", type=["xlsx"])
         if up_map is not None:
             if st.button("🚀 Оновити базу категорій для всіх клієнтів"):
                 with st.spinner("Оновлюємо хмарну базу..."):
-                    s_c, g_c = import_category_map_to_cloud(up_map)
-                    st.success(f"Базу успішно оновлено: {s_c} артикулів!")
+                    s_c, g_c, t_c = import_category_map_to_cloud(up_map)
+                    st.success(f"Базу успішно оновлено: {s_c} артикулів та {t_c} перекладів (UA -> RU)!")
                     st.rerun()
 
     st.divider()
@@ -586,6 +623,9 @@ def render_workspace(active_username: str):
 
     cur.execute("SELECT supplier_group, site_category FROM group_fallback_map")
     group_to_cat = {r["supplier_group"]: r["site_category"] for r in cur.fetchall()}
+
+    cur.execute("SELECT cat_ua, cat_ru FROM category_translations")
+    ua_to_ru_cat = {r["cat_ua"]: r["cat_ru"] for r in cur.fetchall()}
 
     cur.execute("SELECT COUNT(*) as cnt FROM synced_products WHERE username = %s", (active_username,))
     current_synced = cur.fetchone()["cnt"]
@@ -862,8 +902,16 @@ def render_workspace(active_username: str):
 
                 if new_brands_found or new_cats_found:
                     buf_refs = io.BytesIO()
+                    sorted_ua_cats = sorted(list(new_cats_found))
+                    cats_table = [
+                        {
+                            "Нові розділи (UA)": c_ua,
+                            "Нові розділи (RU)": ua_to_ru_cat.get(c_ua, "")
+                        }
+                        for c_ua in sorted_ua_cats
+                    ]
                     with pd.ExcelWriter(buf_refs, engine="openpyxl") as writer:
-                        pd.DataFrame({"Нові розділи (UA)": sorted(list(new_cats_found))}).to_excel(writer, sheet_name="Категорії", index=False)
+                        pd.DataFrame(cats_table).to_excel(writer, sheet_name="Категорії", index=False)
                         pd.DataFrame({"Нові бренди": sorted(list(new_brands_found))}).to_excel(writer, sheet_name="Бренди", index=False)
                     gen_bundle["files"]["refs"] = ("📥 3. Довідник категорій та брендів", buf_refs.getvalue(), f"{store_label}_3_categories_brands.xlsx")
 
