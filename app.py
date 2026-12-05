@@ -174,6 +174,13 @@ def load_client_settings(raw_json: str) -> dict:
     return defaults
 
 
+def toggle_all_subcategories(master_key: str, child_keys: list):
+    """Синхронізує стан усіх підгруп 2-го рівня при кліку на головну галочку."""
+    new_state = bool(st.session_state.get(master_key, False))
+    for ck in child_keys:
+        st.session_state[ck] = new_state
+
+
 # ==============================================================================
 # ЗАВАНТАЖЕННЯ ДОВІДНИКА КАТЕГОРІЙ ТА ПЕРЕКЛАДІВ (category_map.xlsx) У ХМАРУ
 # ==============================================================================
@@ -475,7 +482,7 @@ def render_user_guide():
 ### Як користуватися сервісом (покроково)
 1. **Перевірте префікс зліва:** у бічній панелі вказано префікс вашого магазину (наприклад, `MT-`), який автоматично додається до кожного артикулу постачальника, щоб уникнути дублів на сайті.
 2. **Крок 1 (Завантаження прайсу):** натисніть **«Завантажити та розібрати XML постачальника»** для отримання актуальних цін і залишків онлайн (або завантажте Excel-файл постачальника вручну).
-3. **Крок 2 (Вибір категорій вітрини до 2-го рівня та фільтри):** розкрийте потрібні головні розділи магазину, позначте галочками підкатегорії 2-го рівня, подивіться живий підрахунок товарів під списком та вкажіть фільтри залишку і мінімальної закупівельної ціни.
+3. **Крок 2 (Вибір категорій вітрини до 2-го рівня та фільтри):** поставте галочку **«Всі»** біля головної категорії, щоб миттєво вибрати всі її підрозділи, або розкрийте головний розділ для точкового вибору підкатегорій 2-го рівня.
 4. **Крок 3 (Націнка та акції):** налаштуйте відсоток націнки для кожного цінового діапазону, діапазон накрутки для закресленої «Старої ціни» та кількість днів до завершення акції.
 5. **Крок 4 (Збереження налаштувань та формування файлів):** натисніть **«💾 Зберегти мої налаштування»**, щоб усі обрані категорії, фільтри та націнки закріпилися за вашим акаунтом на майбутнє, а потім натисніть **«🚀 Сформувати файли вивантаження для Хорошопа»**.
 
@@ -664,6 +671,180 @@ def render_admin_panel():
 
 
 # ==============================================================================
+# ШВИДКИЙ ФРАГМЕНТ ВИБОРУ КАТЕГОРІЙ ТА ФІЛЬТРІВ (БЕЗ ПЕРЕЗАВАНТАЖЕННЯ СТОРІНКИ)
+# ==============================================================================
+
+@st.fragment
+def render_category_selector_fragment(df_sup: pd.DataFrame, saved_cfg: dict):
+    st.subheader("Крок 2. Вибір категорій вітрини (до 2-го рівня) та фільтри")
+    st.caption("Поставте галочку «Всі» зліва біля головної категорії, щоб миттєво обрати весь розділ, або розкрийте список для вибору окремих підкатегорій.")
+
+    saved_l2_set = set(saved_cfg.get("selected_l2_paths", []))
+    saved_unmapped = bool(saved_cfg.get("include_unmapped", False))
+
+    mapped_df = df_sup[df_sup["is_mapped"]]
+    unmapped_df = df_sup[~df_sup["is_mapped"]]
+
+    l1_stats = (
+        mapped_df.groupby("cat_l1")
+        .agg(
+            total_cnt=("raw_sku", "nunique"),
+            stock_cnt=("raw_sku", lambda s: mapped_df.loc[s.index][mapped_df.loc[s.index, "in_stock"]]["raw_sku"].nunique())
+        )
+        .reset_index()
+        .sort_values("stock_cnt", ascending=False)
+    )
+
+    chosen_l2_paths = []
+
+    # Єдине компактне вікно з прокруткою для всіх категорій
+    with st.container(height=420, border=True):
+        for _, l1_row in l1_stats.iterrows():
+            l1_name = l1_row["cat_l1"]
+            l1_tot = int(l1_row["total_cnt"])
+            l1_stk = int(l1_row["stock_cnt"])
+
+            sub_df = mapped_df[mapped_df["cat_l1"] == l1_name]
+            l2_stats = (
+                sub_df.groupby("cat_l2")
+                .agg(
+                    total_cnt=("raw_sku", "nunique"),
+                    stock_cnt=("raw_sku", lambda s: sub_df.loc[s.index][sub_df.loc[s.index, "in_stock"]]["raw_sku"].nunique())
+                )
+                .reset_index()
+                .sort_values("stock_cnt", ascending=False)
+            )
+
+            l2_rows_list = list(l2_stats.itertuples())
+            child_keys = [f"cb_l2_{r.cat_l2}" for r in l2_rows_list]
+            master_key = f"cb_l1_all_{l1_name}"
+
+            for r in l2_rows_list:
+                ck = f"cb_l2_{r.cat_l2}"
+                if ck not in st.session_state:
+                    st.session_state[ck] = (r.cat_l2 in saved_l2_set)
+
+            checked_count = sum(1 for ck in child_keys if st.session_state.get(ck, False))
+            all_selected_now = (len(child_keys) > 0 and checked_count == len(child_keys))
+            st.session_state[master_key] = all_selected_now
+
+            badge = f" — обрано: {checked_count} з {len(child_keys)}" if checked_count > 0 else ""
+
+            row_col_cb, row_col_exp = st.columns([0.10, 0.90])
+            with row_col_cb:
+                st.checkbox(
+                    "Всі",
+                    key=master_key,
+                    on_change=toggle_all_subcategories,
+                    args=(master_key, child_keys),
+                    help=f"Обрати або зняти всі підгрупи розділу «{l1_name}»"
+                )
+            with row_col_exp:
+                with st.expander(f"📁 {l1_name} (всього: {l1_tot} | в наявності: {l1_stk}){badge}", expanded=False):
+                    cols_l2 = st.columns(2)
+                    for idx_l2, l2_row in enumerate(l2_rows_list):
+                        l2_full = l2_row.cat_l2
+                        ck = f"cb_l2_{l2_full}"
+                        l2_short = l2_full.split("/", 1)[1] if "/" in l2_full else f"{l2_full} (основний розділ)"
+                        cb_label = f"{l2_short} (всього: {int(l2_row.total_cnt)} | в наявн.: {int(l2_row.stock_cnt)})"
+                        is_checked = cols_l2[idx_l2 % 2].checkbox(
+                            cb_label,
+                            key=ck
+                        )
+                        if is_checked:
+                            chosen_l2_paths.append(l2_full)
+
+        # Окремий блок для нових нерозмічених товарів у кінці вікна
+        unmapped_tot = int(unmapped_df["raw_sku"].nunique())
+        unmapped_stk = int(unmapped_df[unmapped_df["in_stock"]]["raw_sku"].nunique()) if unmapped_tot > 0 else 0
+        include_unmapped = False
+        if unmapped_tot > 0:
+            if "cb_include_unmapped" not in st.session_state:
+                st.session_state["cb_include_unmapped"] = saved_unmapped
+            u_col_cb, u_col_exp = st.columns([0.10, 0.90])
+            with u_col_cb:
+                include_unmapped = st.checkbox(
+                    "Всі",
+                    key="cb_include_unmapped",
+                    help="Додати всі нові нерозмічені товари у файл №4"
+                )
+            with u_col_exp:
+                with st.expander(f"⚠️ Нові товари без категорії в базі (всього: {unmapped_tot} | в наявності: {unmapped_stk})", expanded=False):
+                    st.write(f"Нові позиції постачальника ({unmapped_tot} шт. / в наявності: {unmapped_stk}), яких ще немає в довіднику точних артикулів. При активації галочки «Всі» вони вивантажаться у файл №4.")
+
+    st.write("")
+    col_f1, col_f2, col_f3 = st.columns(3)
+    with col_f1:
+        hide_new_on_site = st.checkbox(
+            "🙈 Для нових товарів ставити Отображать = Нет",
+            value=bool(saved_cfg["hide_new_on_site"]),
+            key="frag_hide_new"
+        )
+    with col_f2:
+        only_in_stock = st.checkbox(
+            "✅ Брати тільки товари в наявності",
+            value=bool(saved_cfg["only_in_stock"]),
+            key="frag_only_stock"
+        )
+    with col_f3:
+        min_qty = st.number_input(
+            "Мінімальний залишок у постачальника (шт.)",
+            min_value=1, max_value=100, value=int(saved_cfg["min_qty"]),
+            key="frag_min_qty"
+        )
+
+    col_pmin1, col_pmin2 = st.columns([2, 1])
+    with col_pmin1:
+        min_price_enabled = st.checkbox(
+            "🚫 Не завантажувати товари дешевше вказаної ціни постачальника",
+            value=bool(saved_cfg["min_price_enabled"]),
+            key="frag_min_price_on"
+        )
+    with col_pmin2:
+        min_price_val = st.number_input(
+            "Мінімальна закупівельна ціна (грн)",
+            min_value=1, max_value=100000, value=int(saved_cfg["min_price_val"]), step=50,
+            disabled=not min_price_enabled,
+            key="frag_min_price_val"
+        )
+
+    # Зберігаємо поточний вибір у session_state для передачі у кнопку збереження та експорту
+    st.session_state["active_selection_state"] = {
+        "chosen_l2_paths": chosen_l2_paths,
+        "include_unmapped": include_unmapped,
+        "hide_new_on_site": hide_new_on_site,
+        "only_in_stock": only_in_stock,
+        "min_qty": min_qty,
+        "min_price_enabled": min_price_enabled,
+        "min_price_val": min_price_val
+    }
+
+    cond_mapped = (df_sup["is_mapped"]) & (df_sup["cat_l2"].isin(chosen_l2_paths))
+    cond_unmapped = (~df_sup["is_mapped"]) & include_unmapped
+    selected_pool = df_sup[cond_mapped | cond_unmapped]
+
+    if not selected_pool.empty:
+        sel_total_sum = int(selected_pool["raw_sku"].nunique())
+        sel_stock_sum = int(selected_pool[selected_pool["in_stock"]]["raw_sku"].nunique())
+
+        preview_df = selected_pool
+        if only_in_stock:
+            preview_df = preview_df[(preview_df["in_stock"]) & (preview_df["qty"] >= min_qty)]
+        if min_price_enabled:
+            preview_df = preview_df[preview_df["price"] >= float(min_price_val)]
+        unique_ready_cnt = int(preview_df["raw_sku"].nunique())
+
+        st.info(
+            f"📊 **Підсумок по обраних розділах ({len(chosen_l2_paths)} підкатегорій):** "
+            f"Всього товарів: **{sel_total_sum}** | "
+            f"В наявності: **{sel_stock_sum}** | "
+            f"Після фільтрів (залишок і ціна) піде у вивантаження: **{unique_ready_cnt}** унікальних товарів."
+        )
+    else:
+        st.caption("ℹ️ Позначте галочку «Всі» біля головної категорії або розкрийте її для вибору підрозділів 2-го рівня.")
+
+
+# ==============================================================================
 # РОБОЧИЙ КАБІНЕТ СИНХРОНІЗАЦІЇ (ДЛЯ КЛІЄНТІВ ТА АДМІНІСТРАТОРА)
 # ==============================================================================
 
@@ -735,6 +916,19 @@ def render_workspace(active_username: str):
             with st.spinner("Завантажуємо та парсимо XML Opt-Drop..."):
                 try:
                     df_raw = parse_optdrop_xml(xml_url_input)
+                    # Попередньо розмічаємо ієрархію один раз при завантаженні прайсу
+                    def map_item_hierarchy(row):
+                        r_sku = row["raw_sku"]
+                        exact_ua = sku_to_cat.get(r_sku)
+                        if exact_ua:
+                            h_full = format_horoshop_category(exact_ua)
+                            l1, l2 = extract_two_levels(h_full)
+                            return pd.Series([True, exact_ua, h_full, l1, l2])
+                        fallback_ua = group_to_cat.get(row["supplier_group"], sanitize_category_path(row["supplier_group"]))
+                        h_full = format_horoshop_category(fallback_ua)
+                        return pd.Series([False, fallback_ua, h_full, "⚠️ Нові товари без категорії в базі", "__UNMAPPED__"])
+
+                    df_raw[["is_mapped", "raw_site_cat", "horoshop_cat", "cat_l1", "cat_l2"]] = df_raw.apply(map_item_hierarchy, axis=1)
                     st.session_state["supplier_df"] = df_raw
                     st.session_state.pop("generated_files", None)
                     conn = get_conn()
@@ -755,6 +949,18 @@ def render_workspace(active_username: str):
             if st.button("🔄 Розібрати Excel постачальника", type="primary"):
                 with st.spinner("Читаємо файл постачальника та згортаємо характеристики..."):
                     df_raw = parse_optdrop_excel(supplier_xlsx)
+                    def map_item_hierarchy(row):
+                        r_sku = row["raw_sku"]
+                        exact_ua = sku_to_cat.get(r_sku)
+                        if exact_ua:
+                            h_full = format_horoshop_category(exact_ua)
+                            l1, l2 = extract_two_levels(h_full)
+                            return pd.Series([True, exact_ua, h_full, l1, l2])
+                        fallback_ua = group_to_cat.get(row["supplier_group"], sanitize_category_path(row["supplier_group"]))
+                        h_full = format_horoshop_category(fallback_ua)
+                        return pd.Series([False, fallback_ua, h_full, "⚠️ Нові товари без категорії в базі", "__UNMAPPED__"])
+
+                    df_raw[["is_mapped", "raw_site_cat", "horoshop_cat", "cat_l1", "cat_l2"]] = df_raw.apply(map_item_hierarchy, axis=1)
                     st.session_state["supplier_df"] = df_raw
                     st.session_state.pop("generated_files", None)
                     conn = get_conn()
@@ -766,145 +972,20 @@ def render_workspace(active_username: str):
                     st.success(f"Успішно розібрано унікальних товарів з Excel: {len(df_raw)}")
 
     if "supplier_df" in st.session_state:
-        df_sup = st.session_state["supplier_df"].copy()
-
-        # Прив'язуємо кожен товар до нашої структури вітрини (до 2-го рівня)
-        def map_item_hierarchy(row):
-            r_sku = row["raw_sku"]
-            exact_ua = sku_to_cat.get(r_sku)
-            if exact_ua:
-                h_full = format_horoshop_category(exact_ua)
-                l1, l2 = extract_two_levels(h_full)
-                return pd.Series([True, exact_ua, h_full, l1, l2])
-            fallback_ua = group_to_cat.get(row["supplier_group"], sanitize_category_path(row["supplier_group"]))
-            h_full = format_horoshop_category(fallback_ua)
-            return pd.Series([False, fallback_ua, h_full, "⚠️ Нові товари без категорії в базі", "__UNMAPPED__"])
-
-        df_sup[["is_mapped", "raw_site_cat", "horoshop_cat", "cat_l1", "cat_l2"]] = df_sup.apply(map_item_hierarchy, axis=1)
-
+        df_sup = st.session_state["supplier_df"]
         st.divider()
-        st.subheader("Крок 2. Вибір категорій вітрини (до 2-го рівня) та фільтри")
-        st.caption("Розкрийте потрібну головну категорію магазину та позначте галочками підрозділи 2-го рівня.")
 
-        saved_l2_set = set(saved_cfg.get("selected_l2_paths", []))
-        saved_unmapped = bool(saved_cfg.get("include_unmapped", False))
+        # Швидкий фрагмент вибору категорій без перезавантаження всієї сторінки
+        render_category_selector_fragment(df_sup, saved_cfg)
 
-        # Будуємо дерево: Головна категорія (1-й рівень) -> Підкатегорії (2-й рівень)
-        mapped_df = df_sup[df_sup["is_mapped"]]
-        unmapped_df = df_sup[~df_sup["is_mapped"]]
-
-        l1_stats = (
-            mapped_df.groupby("cat_l1")
-            .agg(
-                total_cnt=("raw_sku", "nunique"),
-                stock_cnt=("raw_sku", lambda s: mapped_df.loc[s.index][mapped_df.loc[s.index, "in_stock"]]["raw_sku"].nunique())
-            )
-            .reset_index()
-            .sort_values("stock_cnt", ascending=False)
-        )
-
-        chosen_l2_paths = []
-
-        for _, l1_row in l1_stats.iterrows():
-            l1_name = l1_row["cat_l1"]
-            l1_tot = int(l1_row["total_cnt"])
-            l1_stk = int(l1_row["stock_cnt"])
-
-            sub_df = mapped_df[mapped_df["cat_l1"] == l1_name]
-            l2_stats = (
-                sub_df.groupby("cat_l2")
-                .agg(
-                    total_cnt=("raw_sku", "nunique"),
-                    stock_cnt=("raw_sku", lambda s: sub_df.loc[s.index][sub_df.loc[s.index, "in_stock"]]["raw_sku"].nunique())
-                )
-                .reset_index()
-                .sort_values("stock_cnt", ascending=False)
-            )
-
-            preselected_in_l1 = sum(1 for p in l2_stats["cat_l2"] if p in saved_l2_set)
-            badge = f" — обрано: {preselected_in_l1}" if preselected_in_l1 > 0 else ""
-
-            with st.expander(f"📁 {l1_name} (всього: {l1_tot} | в наявності: {l1_stk}+){badge}", expanded=(preselected_in_l1 > 0)):
-                cols_l2 = st.columns(2)
-                for idx_l2, l2_row in enumerate(l2_stats.itertuples()):
-                    l2_full = l2_row.cat_l2
-                    l2_short = l2_full.split("/", 1)[1] if "/" in l2_full else f"{l2_full} (основний розділ)"
-                    cb_label = f"{l2_short} ({int(l2_row.total_cnt)} / {int(l2_row.stock_cnt)}+)"
-                    is_checked = cols_l2[idx_l2 % 2].checkbox(
-                        cb_label,
-                        value=(l2_full in saved_l2_set),
-                        key=f"cb_l2_{l2_full}"
-                    )
-                    if is_checked:
-                        chosen_l2_paths.append(l2_full)
-
-        # Окремий блок для товарів, яких ще немає в базі точних артикулів
-        unmapped_tot = int(unmapped_df["raw_sku"].nunique())
-        unmapped_stk = int(unmapped_df[unmapped_df["in_stock"]]["raw_sku"].nunique()) if unmapped_tot > 0 else 0
-        include_unmapped = False
-        if unmapped_tot > 0:
-            with st.expander(f"⚠️ Нові товари без категорії в базі (всього: {unmapped_tot} | в наявності: {unmapped_stk}+)", expanded=saved_unmapped):
-                include_unmapped = st.checkbox(
-                    f"Додати у вивантаження нові нерозмічені товари ({unmapped_tot} шт. / в наявності {unmapped_stk}+) у файл №4 для подальшої розмітки",
-                    value=saved_unmapped,
-                    key="cb_include_unmapped"
-                )
-
-        st.divider()
-        col_f1, col_f2, col_f3 = st.columns(3)
-        with col_f1:
-            hide_new_on_site = st.checkbox(
-                "🙈 Для нових товарів ставити Отображать = Нет",
-                value=bool(saved_cfg["hide_new_on_site"])
-            )
-        with col_f2:
-            only_in_stock = st.checkbox(
-                "✅ Брати тільки товари в наявності (+)",
-                value=bool(saved_cfg["only_in_stock"])
-            )
-        with col_f3:
-            min_qty = st.number_input(
-                "Мінімальний залишок у постачальника (шт.)",
-                min_value=1, max_value=100, value=int(saved_cfg["min_qty"])
-            )
-
-        col_pmin1, col_pmin2 = st.columns([2, 1])
-        with col_pmin1:
-            min_price_enabled = st.checkbox(
-                "🚫 Не завантажувати товари дешевше вказаної ціни постачальника",
-                value=bool(saved_cfg["min_price_enabled"])
-            )
-        with col_pmin2:
-            min_price_val = st.number_input(
-                "Мінімальна закупівельна ціна (грн)",
-                min_value=1, max_value=100000, value=int(saved_cfg["min_price_val"]), step=50,
-                disabled=not min_price_enabled
-            )
-
-        # Живий підрахунок обраних товарів під списком категорій та фільтрами
-        cond_mapped = (df_sup["is_mapped"]) & (df_sup["cat_l2"].isin(chosen_l2_paths))
-        cond_unmapped = (~df_sup["is_mapped"]) & include_unmapped
-        selected_pool = df_sup[cond_mapped | cond_unmapped].copy()
-
-        if not selected_pool.empty:
-            sel_total_sum = int(selected_pool["raw_sku"].nunique())
-            sel_stock_sum = int(selected_pool[selected_pool["in_stock"]]["raw_sku"].nunique())
-
-            preview_df = selected_pool.copy()
-            if only_in_stock:
-                preview_df = preview_df[(preview_df["in_stock"]) & (preview_df["qty"] >= min_qty)]
-            if min_price_enabled:
-                preview_df = preview_df[preview_df["price"] >= float(min_price_val)]
-            unique_ready_cnt = int(preview_df["raw_sku"].nunique())
-
-            st.info(
-                f"📊 **Підсумок по обраних розділах ({len(chosen_l2_paths)} підкатегорій):** "
-                f"Всього товарів: **{sel_total_sum}** | "
-                f"В наявності (+): **{sel_stock_sum}** | "
-                f"Після фільтрів (залишок і ціна) піде у вивантаження: **{unique_ready_cnt}** унікальних товарів."
-            )
-        else:
-            st.caption("ℹ️ Розкрийте головні розділи вище та позначте галочками потрібні підкатегорії 2-го рівня.")
+        sel_state = st.session_state.get("active_selection_state", {})
+        chosen_l2_paths = sel_state.get("chosen_l2_paths", [])
+        include_unmapped = sel_state.get("include_unmapped", False)
+        hide_new_on_site = sel_state.get("hide_new_on_site", bool(saved_cfg["hide_new_on_site"]))
+        only_in_stock = sel_state.get("only_in_stock", bool(saved_cfg["only_in_stock"]))
+        min_qty = sel_state.get("min_qty", int(saved_cfg["min_qty"]))
+        min_price_enabled = sel_state.get("min_price_enabled", bool(saved_cfg["min_price_enabled"]))
+        min_price_val = sel_state.get("min_price_val", int(saved_cfg["min_price_val"]))
 
         st.subheader("Крок 3. Ступінчаста націнка та акційна стара ціна")
         c1, c2, c3, c4, c5 = st.columns(5)
@@ -997,7 +1078,7 @@ def render_workspace(active_username: str):
 
         if run_export_clicked:
             if not chosen_l2_paths and not include_unmapped:
-                st.warning("Позначте галочками хоча б одну підкатегорію вище!")
+                st.warning("Позначте галочками хоча б одну категорію вище!")
             else:
                 conn = get_conn()
                 cur = conn.cursor(cursor_factory=RealDictCursor)
@@ -1015,7 +1096,10 @@ def render_workspace(active_username: str):
                 known_brands = {r["brand"] for r in synced_rows if r["brand"]}
                 known_cats = {format_horoshop_category(r["site_category"]) for r in synced_rows if r["site_category"]}
 
-                filtered = selected_pool.copy()
+                cond_mapped = (df_sup["is_mapped"]) & (df_sup["cat_l2"].isin(chosen_l2_paths))
+                cond_unmapped = (~df_sup["is_mapped"]) & include_unmapped
+                filtered = df_sup[cond_mapped | cond_unmapped].copy()
+
                 if only_in_stock:
                     filtered = filtered[(filtered["in_stock"]) & (filtered["qty"] >= min_qty)]
                 if min_price_enabled:
