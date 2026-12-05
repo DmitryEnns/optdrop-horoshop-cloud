@@ -133,9 +133,22 @@ def format_horoshop_category(cat_path: str) -> str:
     return "/".join(parts)
 
 
+def extract_two_levels(horoshop_path: str):
+    """Повертає (Головна категорія 1-го рівня, Шлях до 2-го рівня включно)."""
+    if not horoshop_path:
+        return "", ""
+    parts = [p.strip() for p in horoshop_path.split("/") if p.strip()]
+    if not parts:
+        return "", ""
+    l1 = parts[0]
+    l2 = f"{parts[0]}/{parts[1]}" if len(parts) >= 2 else parts[0]
+    return l1, l2
+
+
 def load_client_settings(raw_json: str) -> dict:
     defaults = {
-        "group_by_root": True,
+        "selected_l2_paths": [],
+        "include_unmapped": False,
         "hide_new_on_site": True,
         "only_in_stock": True,
         "min_qty": 2,
@@ -254,7 +267,7 @@ def import_category_map_to_cloud(excel_source):
 
 
 # ==============================================================================
-# ПАРСЕР ДЖЕРЕЛ ПОСТАЧАЛЬНИКА (XML З ІЄРАРХІЄЮ БАТЬКІВСЬКИХ ГРУП АБО EXCEL)
+# ПАРСЕР ДЖЕРЕЛ ПОСТАЧАЛЬНИКА (XML ПО ПОСИЛАННЮ АБО EXCEL ВРУЧНУ)
 # ==============================================================================
 
 def parse_optdrop_xml(xml_url: str) -> pd.DataFrame:
@@ -262,31 +275,12 @@ def parse_optdrop_xml(xml_url: str) -> pd.DataFrame:
     resp.raise_for_status()
     root = ET.fromstring(resp.content)
 
-    # Будуємо дерево категорій з урахуванням parentId
-    cat_nodes = {}
+    categories_dict = {}
     for cat in root.findall(".//categories/category"):
         cid = (cat.attrib.get("id") or "").strip()
-        pid = (cat.attrib.get("parentId") or "").strip()
         cname = (cat.text or "").strip()
         if cid:
-            cat_nodes[cid] = {"name": cname, "parent_id": pid}
-
-    def resolve_root_and_leaf(cid: str):
-        if cid not in cat_nodes:
-            fallback = f"ID_{cid}" if cid else "Без категорії"
-            return fallback, fallback
-        leaf_name = cat_nodes[cid]["name"]
-        curr = cid
-        visited = set()
-        while curr in cat_nodes and cat_nodes[curr]["parent_id"] and curr not in visited:
-            visited.add(curr)
-            parent = cat_nodes[curr]["parent_id"]
-            if parent in cat_nodes:
-                curr = parent
-            else:
-                break
-        root_name = cat_nodes[curr]["name"]
-        return root_name, leaf_name
+            categories_dict[cid] = cname
 
     items = []
     for offer in root.findall(".//offers/offer"):
@@ -316,7 +310,7 @@ def parse_optdrop_xml(xml_url: str) -> pd.DataFrame:
 
         brand = (offer.findtext("vendor") or "").strip()
         cat_id = (offer.findtext("categoryId") or "").strip()
-        root_group, leaf_group = resolve_root_and_leaf(cat_id)
+        sup_group = categories_dict.get(cat_id, f"ID_{cat_id}")
 
         pics = [p.text.strip() for p in offer.findall("picture") if p.text and p.text.strip()]
         photos_joined = ";".join(pics)
@@ -340,8 +334,7 @@ def parse_optdrop_xml(xml_url: str) -> pd.DataFrame:
             "qty": qty,
             "in_stock": in_stock,
             "brand": brand,
-            "root_group": root_group,
-            "supplier_group": leaf_group,
+            "supplier_group": sup_group,
             "photos": photos_joined,
             "chars": chars
         })
@@ -388,7 +381,6 @@ def parse_optdrop_excel(excel_file) -> pd.DataFrame:
                 "qty": qty,
                 "in_stock": in_stock,
                 "brand": str(row.get("Виробник", "")).strip(),
-                "root_group": grp_name,
                 "supplier_group": grp_name,
                 "photos": ";".join(pics_list),
                 "chars": {}
@@ -476,14 +468,14 @@ def render_user_guide():
     with st.expander("📖 Інструкція та довідка: як працює система і що робити з файлами"):
         st.markdown("""
 ### Навіщо потрібна ця програма?
-Сервіс автоматизує щоденне завантаження та оновлення товарів дропшипінг-постачальника **Opt-Drop** для інтернет-магазинів на платформі **Хорошоп**. Програма сама додає префікс до артикулів, розкладає товари по дереву категорій сайту у форматі Хорошопа (`Розділ/Підрозділ`), рахує роздрібну ціну за ступінчастою націнкою, генерує акційну стару ціну з таймером та відокремлює нові позиції від оновлення залишків.
+Сервіс автоматизує щоденне завантаження та оновлення товарів дропшипінг-постачальника **Opt-Drop** для інтернет-магазинів на платформі **Хорошоп**. Програма сама додає префікс до артикулів, розкладає товари по вашій структурі категорій вітрини (`Розділ/Підрозділ`), рахує роздрібну ціну за ступінчастою націнкою, генерує акційну стару ціну з таймером та відокремлює нові позиції від оновлення залишків.
 
 ---
 
 ### Як користуватися сервісом (покроково)
 1. **Перевірте префікс зліва:** у бічній панелі вказано префікс вашого магазину (наприклад, `MT-`), який автоматично додається до кожного артикулу постачальника, щоб уникнути дублів на сайті.
 2. **Крок 1 (Завантаження прайсу):** натисніть **«Завантажити та розібрати XML постачальника»** для отримання актуальних цін і залишків онлайн (або завантажте Excel-файл постачальника вручну).
-3. **Крок 2 (Вибір категорій та фільтрів):** оберіть режим відображення (основні головні категорії чи всі підгрупи), позначте галочками потрібні розділи, подивіться підсумок обраних товарів під таблицею та налаштуйте фільтри залишку і мінімальної ціни.
+3. **Крок 2 (Вибір категорій вітрини до 2-го рівня та фільтри):** розкрийте потрібні головні розділи магазину, позначте галочками підкатегорії 2-го рівня, подивіться живий підрахунок товарів під списком та вкажіть фільтри залишку і мінімальної закупівельної ціни.
 4. **Крок 3 (Націнка та акції):** налаштуйте відсоток націнки для кожного цінового діапазону, діапазон накрутки для закресленої «Старої ціни» та кількість днів до завершення акції.
 5. **Крок 4 (Збереження налаштувань та формування файлів):** натисніть **«💾 Зберегти мої налаштування»**, щоб усі обрані категорії, фільтри та націнки закріпилися за вашим акаунтом на майбутнє, а потім натисніть **«🚀 Сформувати файли вивантаження для Хорошопа»**.
 
@@ -493,7 +485,7 @@ def render_user_guide():
 * **📥 1. Імпорт нових товарів (Хорошоп):** повністю готові картки нових товарів із розподіленими категоріями через `/`, фотографіями, характеристиками та цінами.
 * **📥 2. Оновлення цін та наявності:** легкий файл тільки для тих товарів, які вже були вивантажені у ваш магазин раніше. Він оновлює виключно ціни, статус наявності та дату акції, **не затираючи ваші унікальні тексти, фото та SEO-налаштування** в Хорошопі.
 * **📥 3. Довідник категорій та брендів:** список нових розділів (одразу на двох мовах — UA та RU у форматі `Розділ/Підрозділ`) і нових виробників, яких ще не було у вашому магазині.
-* **📥 4. Нові товари без точної категорії (формат Хорошопа):** свіжі новинки постачальника, яких ще немає в загальному довіднику точних категорій. Програма вже оформила їх у повному шаблоні Хорошопа (з фото, цінами та характеристиками) і підставила орієнтовний розділ через `/`.
+* **📥 4. Нові товари без точної категорії (формат Хорошопа):** свіжі новинки постачальника, яких ще немає в базі точних артикулів (якщо ви поставили галочку в блоці нерозмічених товарів).
         """)
 
 
@@ -775,75 +767,90 @@ def render_workspace(active_username: str):
 
     if "supplier_df" in st.session_state:
         df_sup = st.session_state["supplier_df"].copy()
-        if "root_group" not in df_sup.columns:
-            df_sup["root_group"] = df_sup["supplier_group"]
+
+        # Прив'язуємо кожен товар до нашої структури вітрини (до 2-го рівня)
+        def map_item_hierarchy(row):
+            r_sku = row["raw_sku"]
+            exact_ua = sku_to_cat.get(r_sku)
+            if exact_ua:
+                h_full = format_horoshop_category(exact_ua)
+                l1, l2 = extract_two_levels(h_full)
+                return pd.Series([True, exact_ua, h_full, l1, l2])
+            fallback_ua = group_to_cat.get(row["supplier_group"], sanitize_category_path(row["supplier_group"]))
+            h_full = format_horoshop_category(fallback_ua)
+            return pd.Series([False, fallback_ua, h_full, "⚠️ Нові товари без категорії в базі", "__UNMAPPED__"])
+
+        df_sup[["is_mapped", "raw_site_cat", "horoshop_cat", "cat_l1", "cat_l2"]] = df_sup.apply(map_item_hierarchy, axis=1)
 
         st.divider()
-        st.subheader("Крок 2. Вибір категорій постачальника та фільтри")
+        st.subheader("Крок 2. Вибір категорій вітрини (до 2-го рівня) та фільтри")
+        st.caption("Розкрийте потрібну головну категорію магазину та позначте галочками підрозділи 2-го рівня.")
 
-        group_mode = st.radio(
-            "Рівень групування прайсу постачальника:",
-            [
-                "📁 Тільки основні головні групи (всі підгрупи об'єднані всередині без дублів)",
-                "📂 Детально по всіх підгрупах постачальника"
-            ],
-            index=0 if saved_cfg.get("group_by_root", True) else 1,
-            horizontal=True
+        saved_l2_set = set(saved_cfg.get("selected_l2_paths", []))
+        saved_unmapped = bool(saved_cfg.get("include_unmapped", False))
+
+        # Будуємо дерево: Головна категорія (1-й рівень) -> Підкатегорії (2-й рівень)
+        mapped_df = df_sup[df_sup["is_mapped"]]
+        unmapped_df = df_sup[~df_sup["is_mapped"]]
+
+        l1_stats = (
+            mapped_df.groupby("cat_l1")
+            .agg(
+                total_cnt=("raw_sku", "nunique"),
+                stock_cnt=("raw_sku", lambda s: mapped_df.loc[s.index][mapped_df.loc[s.index, "in_stock"]]["raw_sku"].nunique())
+            )
+            .reset_index()
+            .sort_values("stock_cnt", ascending=False)
         )
-        group_by_root = group_mode.startswith("📁")
-        active_group_col = "root_group" if group_by_root else "supplier_group"
 
-        # Рахуємо унікальні артикули (raw_sku) по кожній групі, щоб не було дублів у цифрах
-        grp_stats = df_sup.groupby(active_group_col).agg(
-            total_items=("raw_sku", "nunique"),
-            in_stock_items=("raw_sku", lambda s: df_sup.loc[s.index][df_sup.loc[s.index, "in_stock"]]["raw_sku"].nunique()),
-            subgroups_cnt=("supplier_group", "nunique")
-        ).reset_index().sort_values("in_stock_items", ascending=False)
+        chosen_l2_paths = []
 
-        if group_by_root:
-            # Для головної групи беремо найчастішу категорію вітрини серед її товарів
-            root_preview_map = {}
-            for r_name, sub_df in df_sup.groupby("root_group"):
-                mapped_series = sub_df["raw_sku"].map(sku_to_cat).fillna(sub_df["supplier_group"].map(group_to_cat)).dropna()
-                if not mapped_series.empty:
-                    top_cat = mapped_series.value_counts().index[0]
-                    root_preview_map[r_name] = format_horoshop_category(top_cat)
-                else:
-                    root_preview_map[r_name] = "⚠️ Нова група (потрібен Gemini)"
-            grp_stats["Основна категорія вітрини (приклад)"] = grp_stats[active_group_col].map(root_preview_map)
-        else:
-            grp_stats["Основна категорія вітрини (приклад)"] = (
-                grp_stats[active_group_col]
-                .map(group_to_cat)
-                .apply(format_horoshop_category)
-                .replace("", "⚠️ Нова група (потрібен Gemini)")
+        for _, l1_row in l1_stats.iterrows():
+            l1_name = l1_row["cat_l1"]
+            l1_tot = int(l1_row["total_cnt"])
+            l1_stk = int(l1_row["stock_cnt"])
+
+            sub_df = mapped_df[mapped_df["cat_l1"] == l1_name]
+            l2_stats = (
+                sub_df.groupby("cat_l2")
+                .agg(
+                    total_cnt=("raw_sku", "nunique"),
+                    stock_cnt=("raw_sku", lambda s: sub_df.loc[s.index][sub_df.loc[s.index, "in_stock"]]["raw_sku"].nunique())
+                )
+                .reset_index()
+                .sort_values("stock_cnt", ascending=False)
             )
 
-        saved_groups = set((client_row["selected_groups"] or "").split("|||"))
-        grp_stats.insert(0, "Обрати", grp_stats[active_group_col].isin(saved_groups))
+            preselected_in_l1 = sum(1 for p in l2_stats["cat_l2"] if p in saved_l2_set)
+            badge = f" — обрано: {preselected_in_l1}" if preselected_in_l1 > 0 else ""
 
-        display_cols_cfg = {
-            "Обрати": st.column_config.CheckboxColumn("Беремо в роботу", default=False),
-            active_group_col: "Основна група постачальника" if group_by_root else "Підгрупа постачальника",
-            "total_items": "Всього товарів",
-            "in_stock_items": "В наявності (+)",
-            "subgroups_cnt": "Підгруп всередині"
-        }
+            with st.expander(f"📁 {l1_name} (всього: {l1_tot} | в наявності: {l1_stk}+){badge}", expanded=(preselected_in_l1 > 0)):
+                cols_l2 = st.columns(2)
+                for idx_l2, l2_row in enumerate(l2_stats.itertuples()):
+                    l2_full = l2_row.cat_l2
+                    l2_short = l2_full.split("/", 1)[1] if "/" in l2_full else f"{l2_full} (основний розділ)"
+                    cb_label = f"{l2_short} ({int(l2_row.total_cnt)} / {int(l2_row.stock_cnt)}+)"
+                    is_checked = cols_l2[idx_l2 % 2].checkbox(
+                        cb_label,
+                        value=(l2_full in saved_l2_set),
+                        key=f"cb_l2_{l2_full}"
+                    )
+                    if is_checked:
+                        chosen_l2_paths.append(l2_full)
 
-        if not group_by_root:
-            grp_stats = grp_stats.drop(columns=["subgroups_cnt"])
+        # Окремий блок для товарів, яких ще немає в базі точних артикулів
+        unmapped_tot = int(unmapped_df["raw_sku"].nunique())
+        unmapped_stk = int(unmapped_df[unmapped_df["in_stock"]]["raw_sku"].nunique()) if unmapped_tot > 0 else 0
+        include_unmapped = False
+        if unmapped_tot > 0:
+            with st.expander(f"⚠️ Нові товари без категорії в базі (всього: {unmapped_tot} | в наявності: {unmapped_stk}+)", expanded=saved_unmapped):
+                include_unmapped = st.checkbox(
+                    f"Додати у вивантаження нові нерозмічені товари ({unmapped_tot} шт. / в наявності {unmapped_stk}+) у файл №4 для подальшої розмітки",
+                    value=saved_unmapped,
+                    key="cb_include_unmapped"
+                )
 
-        edited_groups = st.data_editor(
-            grp_stats,
-            hide_index=True,
-            use_container_width=True,
-            height=320,
-            column_config=display_cols_cfg
-        )
-
-        selected_rows_df = edited_groups[edited_groups["Обрати"]]
-        chosen_groups = selected_rows_df[active_group_col].tolist()
-
+        st.divider()
         col_f1, col_f2, col_f3 = st.columns(3)
         with col_f1:
             hide_new_on_site = st.checkbox(
@@ -874,12 +881,16 @@ def render_workspace(active_username: str):
                 disabled=not min_price_enabled
             )
 
-        # Живий підрахунок обраних товарів під таблицею та фільтрами
-        if chosen_groups:
-            sel_total_sum = int(selected_rows_df["total_items"].sum())
-            sel_stock_sum = int(selected_rows_df["in_stock_items"].sum())
+        # Живий підрахунок обраних товарів під списком категорій та фільтрами
+        cond_mapped = (df_sup["is_mapped"]) & (df_sup["cat_l2"].isin(chosen_l2_paths))
+        cond_unmapped = (~df_sup["is_mapped"]) & include_unmapped
+        selected_pool = df_sup[cond_mapped | cond_unmapped].copy()
 
-            preview_df = df_sup[df_sup[active_group_col].isin(chosen_groups)].copy()
+        if not selected_pool.empty:
+            sel_total_sum = int(selected_pool["raw_sku"].nunique())
+            sel_stock_sum = int(selected_pool[selected_pool["in_stock"]]["raw_sku"].nunique())
+
+            preview_df = selected_pool.copy()
             if only_in_stock:
                 preview_df = preview_df[(preview_df["in_stock"]) & (preview_df["qty"] >= min_qty)]
             if min_price_enabled:
@@ -887,13 +898,13 @@ def render_workspace(active_username: str):
             unique_ready_cnt = int(preview_df["raw_sku"].nunique())
 
             st.info(
-                f"📊 **Підсумок по обраних категоріях ({len(chosen_groups)} шт.):** "
+                f"📊 **Підсумок по обраних розділах ({len(chosen_l2_paths)} підкатегорій):** "
                 f"Всього товарів: **{sel_total_sum}** | "
                 f"В наявності (+): **{sel_stock_sum}** | "
                 f"Після фільтрів (залишок і ціна) піде у вивантаження: **{unique_ready_cnt}** унікальних товарів."
             )
         else:
-            st.caption("ℹ️ Позначте галочками потрібні категорії у таблиці вище, щоб побачити сумарну кількість товарів.")
+            st.caption("ℹ️ Розкрийте головні розділи вище та позначте галочками потрібні підкатегорії 2-го рівня.")
 
         st.subheader("Крок 3. Ступінчаста націнка та акційна стара ціна")
         c1, c2, c3, c4, c5 = st.columns(5)
@@ -941,7 +952,8 @@ def render_workspace(active_username: str):
             )
 
         current_settings_payload = json.dumps({
-            "group_by_root": group_by_root,
+            "selected_l2_paths": chosen_l2_paths,
+            "include_unmapped": include_unmapped,
             "hide_new_on_site": hide_new_on_site,
             "only_in_stock": only_in_stock,
             "min_qty": min_qty,
@@ -966,10 +978,10 @@ def render_workspace(active_username: str):
                 cur.execute(
                     """
                     UPDATE clients
-                    SET prefix = %s, xml_url = %s, selected_groups = %s, settings_json = %s
+                    SET prefix = %s, xml_url = %s, settings_json = %s
                     WHERE username = %s
                     """,
-                    (prefix_input, xml_url_input, "|||".join(chosen_groups), current_settings_payload, active_username)
+                    (prefix_input, xml_url_input, current_settings_payload, active_username)
                 )
                 conn.commit()
                 cur.close()
@@ -984,18 +996,18 @@ def render_workspace(active_username: str):
             )
 
         if run_export_clicked:
-            if not chosen_groups:
-                st.warning("Позначте галочками хоча б одну категорію постачальника у таблиці вище!")
+            if not chosen_l2_paths and not include_unmapped:
+                st.warning("Позначте галочками хоча б одну підкатегорію вище!")
             else:
                 conn = get_conn()
                 cur = conn.cursor(cursor_factory=RealDictCursor)
                 cur.execute(
                     """
                     UPDATE clients
-                    SET prefix = %s, xml_url = %s, selected_groups = %s, settings_json = %s
+                    SET prefix = %s, xml_url = %s, settings_json = %s
                     WHERE username = %s
                     """,
-                    (prefix_input, xml_url_input, "|||".join(chosen_groups), current_settings_payload, active_username)
+                    (prefix_input, xml_url_input, current_settings_payload, active_username)
                 )
                 cur.execute("SELECT raw_sku, brand, site_category FROM synced_products WHERE username = %s", (active_username,))
                 synced_rows = cur.fetchall()
@@ -1003,7 +1015,7 @@ def render_workspace(active_username: str):
                 known_brands = {r["brand"] for r in synced_rows if r["brand"]}
                 known_cats = {format_horoshop_category(r["site_category"]) for r in synced_rows if r["site_category"]}
 
-                filtered = df_sup[df_sup[active_group_col].isin(chosen_groups)].copy()
+                filtered = selected_pool.copy()
                 if only_in_stock:
                     filtered = filtered[(filtered["in_stock"]) & (filtered["qty"] >= min_qty)]
                 if min_price_enabled:
@@ -1031,13 +1043,10 @@ def render_workspace(active_username: str):
 
                     full_sku = f"{prefix_input}{raw_sku}"
                     sup_grp = item["supplier_group"]
+                    is_exact_mapped = bool(item["is_mapped"])
+                    raw_site_cat = item["raw_site_cat"]
+                    horoshop_cat = item["horoshop_cat"]
 
-                    raw_site_cat = sku_to_cat.get(raw_sku)
-                    is_exact_mapped = bool(raw_site_cat)
-                    if not raw_site_cat:
-                        raw_site_cat = group_to_cat.get(sup_grp, sanitize_category_path(sup_grp))
-
-                    horoshop_cat = format_horoshop_category(raw_site_cat)
                     raw_ru_cat = ua_to_ru_cat.get(raw_site_cat, "")
                     horoshop_ru_cat = format_horoshop_category(raw_ru_cat) if raw_ru_cat else ""
 
