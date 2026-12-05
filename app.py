@@ -935,7 +935,8 @@ def render_workspace(active_username: str):
                 uncat_char_columns = set()
                 new_brands_found = set()
                 new_cats_found = {}
-                newly_synced_records = []
+                newly_synced_map = {}
+                seen_skus_in_run = set()
 
                 now_dt = datetime.now()
                 display_flag = "Нет" if hide_new_on_site else "Да"
@@ -943,6 +944,10 @@ def render_workspace(active_username: str):
 
                 for _, item in filtered.iterrows():
                     raw_sku = item["raw_sku"]
+                    if raw_sku in seen_skus_in_run:
+                        continue
+                    seen_skus_in_run.add(raw_sku)
+
                     full_sku = f"{prefix_input}{raw_sku}"
                     sup_grp = item["supplier_group"]
 
@@ -993,10 +998,11 @@ def render_workspace(active_username: str):
                         avail_str, promo_end_str, display_flag, all_char_columns
                     )
                     new_products_rows.append(row_dict)
-                    newly_synced_records.append((
+                    newly_synced_map[(active_username, raw_sku)] = (
                         active_username, raw_sku, full_sku, horoshop_cat, brand_val, now_dt, avail_str
-                    ))
+                    )
 
+                newly_synced_records = list(newly_synced_map.values())
                 if newly_synced_records:
                     execute_values(
                         cur,
