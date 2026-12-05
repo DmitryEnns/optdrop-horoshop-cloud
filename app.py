@@ -135,6 +135,7 @@ def format_horoshop_category(cat_path: str) -> str:
 
 def load_client_settings(raw_json: str) -> dict:
     defaults = {
+        "group_by_root": True,
         "hide_new_on_site": True,
         "only_in_stock": True,
         "min_qty": 2,
@@ -253,7 +254,7 @@ def import_category_map_to_cloud(excel_source):
 
 
 # ==============================================================================
-# ПАРСЕР ДЖЕРЕЛ ПОСТАЧАЛЬНИКА (XML ПО ПОСИЛАННЮ АБО EXCEL ВРУЧНУ)
+# ПАРСЕР ДЖЕРЕЛ ПОСТАЧАЛЬНИКА (XML З ІЄРАРХІЄЮ БАТЬКІВСЬКИХ ГРУП АБО EXCEL)
 # ==============================================================================
 
 def parse_optdrop_xml(xml_url: str) -> pd.DataFrame:
@@ -261,12 +262,31 @@ def parse_optdrop_xml(xml_url: str) -> pd.DataFrame:
     resp.raise_for_status()
     root = ET.fromstring(resp.content)
 
-    categories_dict = {}
+    # Будуємо дерево категорій з урахуванням parentId
+    cat_nodes = {}
     for cat in root.findall(".//categories/category"):
-        cid = cat.attrib.get("id", "").strip()
+        cid = (cat.attrib.get("id") or "").strip()
+        pid = (cat.attrib.get("parentId") or "").strip()
         cname = (cat.text or "").strip()
         if cid:
-            categories_dict[cid] = cname
+            cat_nodes[cid] = {"name": cname, "parent_id": pid}
+
+    def resolve_root_and_leaf(cid: str):
+        if cid not in cat_nodes:
+            fallback = f"ID_{cid}" if cid else "Без категорії"
+            return fallback, fallback
+        leaf_name = cat_nodes[cid]["name"]
+        curr = cid
+        visited = set()
+        while curr in cat_nodes and cat_nodes[curr]["parent_id"] and curr not in visited:
+            visited.add(curr)
+            parent = cat_nodes[curr]["parent_id"]
+            if parent in cat_nodes:
+                curr = parent
+            else:
+                break
+        root_name = cat_nodes[curr]["name"]
+        return root_name, leaf_name
 
     items = []
     for offer in root.findall(".//offers/offer"):
@@ -296,7 +316,7 @@ def parse_optdrop_xml(xml_url: str) -> pd.DataFrame:
 
         brand = (offer.findtext("vendor") or "").strip()
         cat_id = (offer.findtext("categoryId") or "").strip()
-        sup_group = categories_dict.get(cat_id, f"ID_{cat_id}")
+        root_group, leaf_group = resolve_root_and_leaf(cat_id)
 
         pics = [p.text.strip() for p in offer.findall("picture") if p.text and p.text.strip()]
         photos_joined = ";".join(pics)
@@ -320,7 +340,8 @@ def parse_optdrop_xml(xml_url: str) -> pd.DataFrame:
             "qty": qty,
             "in_stock": in_stock,
             "brand": brand,
-            "supplier_group": sup_group,
+            "root_group": root_group,
+            "supplier_group": leaf_group,
             "photos": photos_joined,
             "chars": chars
         })
@@ -355,6 +376,7 @@ def parse_optdrop_excel(excel_file) -> pd.DataFrame:
 
             pics_raw = str(row.get("Посилання_зображення", "")).strip()
             pics_list = [p.strip() for p in pics_raw.split(",") if p.strip()]
+            grp_name = str(row.get("Ідентифікатор_групи") or row.get("Назва_групи") or "").strip()
 
             grouped[raw_sku] = {
                 "raw_sku": raw_sku,
@@ -366,7 +388,8 @@ def parse_optdrop_excel(excel_file) -> pd.DataFrame:
                 "qty": qty,
                 "in_stock": in_stock,
                 "brand": str(row.get("Виробник", "")).strip(),
-                "supplier_group": str(row.get("Ідентифікатор_групи") or row.get("Назва_групи") or "").strip(),
+                "root_group": grp_name,
+                "supplier_group": grp_name,
                 "photos": ";".join(pics_list),
                 "chars": {}
             }
@@ -460,7 +483,7 @@ def render_user_guide():
 ### Як користуватися сервісом (покроково)
 1. **Перевірте префікс зліва:** у бічній панелі вказано префікс вашого магазину (наприклад, `MT-`), який автоматично додається до кожного артикулу постачальника, щоб уникнути дублів на сайті.
 2. **Крок 1 (Завантаження прайсу):** натисніть **«Завантажити та розібрати XML постачальника»** для отримання актуальних цін і залишків онлайн (або завантажте Excel-файл постачальника вручну).
-3. **Крок 2 (Вибір категорій та фільтрів):** позначте галочками потрібні категорії постачальника, вкажіть мінімальний залишок, за потреби увімкніть фільтр мінімальної закупівельної ціни та оберіть, чи приховувати нові товари на вітрині (`Отображать = Нет`).
+3. **Крок 2 (Вибір категорій та фільтрів):** оберіть режим відображення (основні головні категорії чи всі підгрупи), позначте галочками потрібні розділи, подивіться підсумок обраних товарів під таблицею та налаштуйте фільтри залишку і мінімальної ціни.
 4. **Крок 3 (Націнка та акції):** налаштуйте відсоток націнки для кожного цінового діапазону, діапазон накрутки для закресленої «Старої ціни» та кількість днів до завершення акції.
 5. **Крок 4 (Збереження налаштувань та формування файлів):** натисніть **«💾 Зберегти мої налаштування»**, щоб усі обрані категорії, фільтри та націнки закріпилися за вашим акаунтом на майбутнє, а потім натисніть **«🚀 Сформувати файли вивантаження для Хорошопа»**.
 
@@ -751,39 +774,75 @@ def render_workspace(active_username: str):
                     st.success(f"Успішно розібрано унікальних товарів з Excel: {len(df_raw)}")
 
     if "supplier_df" in st.session_state:
-        df_sup = st.session_state["supplier_df"]
+        df_sup = st.session_state["supplier_df"].copy()
+        if "root_group" not in df_sup.columns:
+            df_sup["root_group"] = df_sup["supplier_group"]
+
         st.divider()
         st.subheader("Крок 2. Вибір категорій постачальника та фільтри")
 
-        grp_stats = df_sup.groupby("supplier_group").agg(
-            total_items=("raw_sku", "count"),
-            in_stock_items=("in_stock", "sum")
+        group_mode = st.radio(
+            "Рівень групування прайсу постачальника:",
+            [
+                "📁 Тільки основні головні групи (всі підгрупи об'єднані всередині без дублів)",
+                "📂 Детально по всіх підгрупах постачальника"
+            ],
+            index=0 if saved_cfg.get("group_by_root", True) else 1,
+            horizontal=True
+        )
+        group_by_root = group_mode.startswith("📁")
+        active_group_col = "root_group" if group_by_root else "supplier_group"
+
+        # Рахуємо унікальні артикули (raw_sku) по кожній групі, щоб не було дублів у цифрах
+        grp_stats = df_sup.groupby(active_group_col).agg(
+            total_items=("raw_sku", "nunique"),
+            in_stock_items=("raw_sku", lambda s: df_sup.loc[s.index][df_sup.loc[s.index, "in_stock"]]["raw_sku"].nunique()),
+            subgroups_cnt=("supplier_group", "nunique")
         ).reset_index().sort_values("in_stock_items", ascending=False)
 
-        grp_stats["Основна категорія вітрини (приклад)"] = (
-            grp_stats["supplier_group"]
-            .map(group_to_cat)
-            .apply(format_horoshop_category)
-            .replace("", "⚠️ Нова група (потрібен Gemini)")
-        )
+        if group_by_root:
+            # Для головної групи беремо найчастішу категорію вітрини серед її товарів
+            root_preview_map = {}
+            for r_name, sub_df in df_sup.groupby("root_group"):
+                mapped_series = sub_df["raw_sku"].map(sku_to_cat).fillna(sub_df["supplier_group"].map(group_to_cat)).dropna()
+                if not mapped_series.empty:
+                    top_cat = mapped_series.value_counts().index[0]
+                    root_preview_map[r_name] = format_horoshop_category(top_cat)
+                else:
+                    root_preview_map[r_name] = "⚠️ Нова група (потрібен Gemini)"
+            grp_stats["Основна категорія вітрини (приклад)"] = grp_stats[active_group_col].map(root_preview_map)
+        else:
+            grp_stats["Основна категорія вітрини (приклад)"] = (
+                grp_stats[active_group_col]
+                .map(group_to_cat)
+                .apply(format_horoshop_category)
+                .replace("", "⚠️ Нова група (потрібен Gemini)")
+            )
 
         saved_groups = set((client_row["selected_groups"] or "").split("|||"))
-        grp_stats.insert(0, "Обрати", grp_stats["supplier_group"].isin(saved_groups))
+        grp_stats.insert(0, "Обрати", grp_stats[active_group_col].isin(saved_groups))
+
+        display_cols_cfg = {
+            "Обрати": st.column_config.CheckboxColumn("Беремо в роботу", default=False),
+            active_group_col: "Основна група постачальника" if group_by_root else "Підгрупа постачальника",
+            "total_items": "Всього товарів",
+            "in_stock_items": "В наявності (+)",
+            "subgroups_cnt": "Підгруп всередині"
+        }
+
+        if not group_by_root:
+            grp_stats = grp_stats.drop(columns=["subgroups_cnt"])
 
         edited_groups = st.data_editor(
             grp_stats,
             hide_index=True,
             use_container_width=True,
             height=320,
-            column_config={
-                "Обрати": st.column_config.CheckboxColumn("Беремо в роботу", default=False),
-                "supplier_group": "Група постачальника (Opt-Drop)",
-                "total_items": "Всього товарів",
-                "in_stock_items": "В наявності (+)"
-            }
+            column_config=display_cols_cfg
         )
 
-        chosen_groups = edited_groups[edited_groups["Обрати"]]["supplier_group"].tolist()
+        selected_rows_df = edited_groups[edited_groups["Обрати"]]
+        chosen_groups = selected_rows_df[active_group_col].tolist()
 
         col_f1, col_f2, col_f3 = st.columns(3)
         with col_f1:
@@ -814,6 +873,27 @@ def render_workspace(active_username: str):
                 min_value=1, max_value=100000, value=int(saved_cfg["min_price_val"]), step=50,
                 disabled=not min_price_enabled
             )
+
+        # Живий підрахунок обраних товарів під таблицею та фільтрами
+        if chosen_groups:
+            sel_total_sum = int(selected_rows_df["total_items"].sum())
+            sel_stock_sum = int(selected_rows_df["in_stock_items"].sum())
+
+            preview_df = df_sup[df_sup[active_group_col].isin(chosen_groups)].copy()
+            if only_in_stock:
+                preview_df = preview_df[(preview_df["in_stock"]) & (preview_df["qty"] >= min_qty)]
+            if min_price_enabled:
+                preview_df = preview_df[preview_df["price"] >= float(min_price_val)]
+            unique_ready_cnt = int(preview_df["raw_sku"].nunique())
+
+            st.info(
+                f"📊 **Підсумок по обраних категоріях ({len(chosen_groups)} шт.):** "
+                f"Всього товарів: **{sel_total_sum}** | "
+                f"В наявності (+): **{sel_stock_sum}** | "
+                f"Після фільтрів (залишок і ціна) піде у вивантаження: **{unique_ready_cnt}** унікальних товарів."
+            )
+        else:
+            st.caption("ℹ️ Позначте галочками потрібні категорії у таблиці вище, щоб побачити сумарну кількість товарів.")
 
         st.subheader("Крок 3. Ступінчаста націнка та акційна стара ціна")
         c1, c2, c3, c4, c5 = st.columns(5)
@@ -861,6 +941,7 @@ def render_workspace(active_username: str):
             )
 
         current_settings_payload = json.dumps({
+            "group_by_root": group_by_root,
             "hide_new_on_site": hide_new_on_site,
             "only_in_stock": only_in_stock,
             "min_qty": min_qty,
@@ -922,7 +1003,7 @@ def render_workspace(active_username: str):
                 known_brands = {r["brand"] for r in synced_rows if r["brand"]}
                 known_cats = {format_horoshop_category(r["site_category"]) for r in synced_rows if r["site_category"]}
 
-                filtered = df_sup[df_sup["supplier_group"].isin(chosen_groups)].copy()
+                filtered = df_sup[df_sup[active_group_col].isin(chosen_groups)].copy()
                 if only_in_stock:
                     filtered = filtered[(filtered["in_stock"]) & (filtered["qty"] >= min_qty)]
                 if min_price_enabled:
